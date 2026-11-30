@@ -14,11 +14,17 @@ export interface HtmlParser {
 }
 
 const STATUS_MARKER = "\u2063\u200c\u200d\u2063";
-// Older builds could serialize their text-bearing status element directly after
-// the message. Keep removing its unique marker without deleting the whole line.
+// Older builds could serialize their text-bearing status element into the
+// plaintext body. Its unique marker lets us remove a standalone status line
+// even when another extension later appends text, without matching user text.
 const MARKED_STATUS_LINE_RE = new RegExp(
-  String.raw`(?:\r?\n)*[ \t]*${STATUS_MARKER}[^\r\n]*$`,
-  "u",
+  String.raw`(?:^[ \t]*${STATUS_MARKER}[^\r\n]*(?:\r?\n)?|(?:\r?\n)[ \t]*${STATUS_MARKER}[^\r\n]*(?=\r?\n|$))`,
+  "gu",
+);
+// Thunderbird could also append the status directly to the final message line.
+const MARKED_STATUS_SUFFIX_RE = new RegExp(
+  String.raw`${STATUS_MARKER}[^\r\n]*`,
+  "gu",
 );
 const LEGACY_STATUS_LINE_RE =
   /(?:^|(?:\r?\n)+)(?:--\s*(?:INSERT|NORMAL|VISUAL(?: LINE)?|vim off)\s*--|[/?][^\r\n]*)(?:\s*\d+,\S+\s+(?:Top|Bot|All|\d+%))?\s*$/;
@@ -26,6 +32,7 @@ const LEGACY_STATUS_LINE_RE =
 export function scrubPlainTextBody(body: string): string {
   return body
     .replace(MARKED_STATUS_LINE_RE, "")
+    .replace(MARKED_STATUS_SUFFIX_RE, "")
     .replace(LEGACY_STATUS_LINE_RE, "");
 }
 

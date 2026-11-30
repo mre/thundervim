@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.1
+
+### Fixed
+
+- **Compose startup, cursor rendering, and navigation no longer mutate the message body.** Rich HTML whitespace is projected without rewriting source nodes, cursor geometry no longer inserts temporary markers, and Relay can insert generated replies without false mutation conflicts.
+
 ## v0.4.0
 
 This release adds a focused Vim Ex command line for composing mail.
