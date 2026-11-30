@@ -38,6 +38,10 @@ import {
 } from "./history-groups.ts";
 import { renderStatusBar } from "./statusbar.ts";
 import {
+  isComposeBlock,
+  projectComposeBody,
+} from "./dom-projection.ts";
+import {
   nativeEditorCommand,
   nativeHistoryCommand,
   vimHistoryCommand,
@@ -46,6 +50,13 @@ import type { State, Mode, SearchInfo } from "./engine.ts";
 import type { ThundervimConfig } from "./config.ts";
 import type { ExAction, ExEdit } from "./ex.ts";
 import type { ExPrompt } from "./ex-prompt.ts";
+import type {
+  DomBoundary as Boundary,
+  DomPoint,
+  TopLevelSpan as Span,
+  ProjectionEntry,
+  DomProjection,
+} from "./dom-projection.ts";
 
 // Diagnostic hook exposed on the window for manual bug reports (Ctrl-Alt-D).
 declare global {
@@ -150,20 +161,6 @@ function multiCursorCount(): number {
 
 // ---------------------------------------------------------- DOM <-> text
 
-const BLOCK: Record<string, number> = {
-  DIV: 1,
-  P: 1,
-  BLOCKQUOTE: 1,
-  PRE: 1,
-  LI: 1,
-  H1: 1,
-  H2: 1,
-  H3: 1,
-  H4: 1,
-  H5: 1,
-  H6: 1,
-  TR: 1,
-};
 
 // Narrowing helpers that mirror the original numeric nodeType checks.
 function isText(node: Node): node is Text {
@@ -178,41 +175,13 @@ interface ReadResult {
   text: string;
   caret: number;
 }
-// A resolved DOM position. `br` marks a point that sits on a <br> newline.
-interface DomPoint {
-  node: Node;
-  offset: number;
-  br?: boolean;
-}
-// A DOM boundary suitable for Range.setStart / setEnd.
-interface Boundary {
-  node: Node;
-  offset: number;
-}
-// A [start, end) linear span of one top-level body child.
-interface Span {
-  node: ChildNode;
-  start: number;
-  end: number;
-  leadingBreak: boolean;
-}
+
 // A [start, end) linear selection span.
 interface LinearRange {
   start: number;
   end: number;
 }
 
-// A <br> that is the body's last child is Gecko's padding/bogus node, not a
-// real line break. Our own writeBuffer never emits one, so skipping it avoids
-// reading a phantom trailing newline from the editor's native markup.
-function isBogusTrailingBr(node: Node): boolean {
-  return (
-    node instanceof Element &&
-    node.tagName === "BR" &&
-    node.parentNode === document.body &&
-    node.parentNode.lastChild === node
-  );
-}
 
 function isChromeOverlay(node: Node): boolean {
   return (
@@ -225,75 +194,28 @@ function isChromeOverlay(node: Node): boolean {
   );
 }
 
-// A block followed by raw text or an inline element has a rendered line break
-// that cannot be discovered by looking only at the following node. Block-to-
-// block and block-to-<br> boundaries are already emitted when those nodes are
-// visited, and literal leading newlines must not be doubled.
-function hasBlockBreakAfter(node: Element): boolean {
-  if (!BLOCK[node.tagName]) return false;
-  let next = node.nextSibling;
-  while (next) {
-    if (isText(next)) {
-      if (!next.data.length) {
-        next = next.nextSibling;
-        continue;
-      }
-      return next.data.charAt(0) !== "\n";
-    }
-    if (!isElement(next) || isChromeOverlay(next)) {
-      next = next.nextSibling;
-      continue;
-    }
-    if (next.tagName === "BR") return false;
-    return !BLOCK[next.tagName];
+function rootOverlay(id: string): HTMLElement | null {
+  const root = document.documentElement;
+  const body = document.body;
+  if (!root) return null;
+  for (const child of Array.from(root.children)) {
+    if (child !== body && child instanceof HTMLElement && child.id === id)
+      return child;
   }
-  return false;
+  return null;
 }
 
 // Serialize the editor body to a linear string and locate the caret offset.
+// The projection virtualizes collapsible HTML whitespace without changing the
+// source DOM, and is also the sole source of edit/cursor boundaries below.
 function readBuffer(): ReadResult | null {
   const body = document.body;
   if (!body) return null;
   const sel = window.getSelection();
   const focusNode: Node | null = sel && sel.rangeCount ? sel.focusNode : null;
   const focusOffset = sel && sel.rangeCount ? sel.focusOffset : 0;
-
-  let text = "";
-  let caret: number | null = null;
-
-  function visit(node: Node): void {
-    if (isText(node)) {
-      if (node === focusNode) caret = text.length + focusOffset;
-      text += node.data;
-      return;
-    }
-    if (!isElement(node) || isChromeOverlay(node)) return;
-    const tag = node.tagName;
-    if (tag === "BR") {
-      if (node === focusNode) caret = text.length;
-      if (isBogusTrailingBr(node)) return; // padding node, not a newline
-      text += "\n";
-      return;
-    }
-    if (BLOCK[tag] && text.length > 0 && text[text.length - 1] !== "\n")
-      text += "\n";
-    const children = node.childNodes;
-    const recordAt = node === focusNode ? focusOffset : -1;
-    for (let i = 0; i < children.length; i++) {
-      if (recordAt === i) caret = text.length;
-      visit(children[i]);
-    }
-    if (recordAt === children.length) caret = text.length;
-    if (
-      hasBlockBreakAfter(node) &&
-      text.length > 0 &&
-      text[text.length - 1] !== "\n"
-    )
-      text += "\n";
-  }
-  visit(body);
-  if (caret == null) caret = text.length;
-  return { text: text, caret: caret };
+  const projection = projectComposeBody(body, focusNode, focusOffset);
+  return { text: projection.text, caret: projection.caret };
 }
 
 const DEBUG_TRACE_LIMIT = 200;
@@ -377,84 +299,21 @@ function traceDebug(
   }
 }
 
-// Rich drafts may contain pretty-printing whitespace that normal HTML layout
-// collapses (including indentation between blocks and wrapped source lines).
-// Canonicalize only that collapsible whitespace before our exact DOM walkers
-// take over; otherwise enabling pre-wrap would expose source indentation as
-// visible mail content. Explicitly preformatted regions remain untouched.
-function normalizeCollapsibleWhitespace(): void {
-  const body = document.body;
-  if (!body) return;
-  const texts: Text[] = [];
-  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node as Text;
-    const parent = text.parentElement;
-    if (!parent || isChromeOverlay(parent)) continue;
-    const whiteSpace = window.getComputedStyle(parent).whiteSpace;
-    if (whiteSpace !== "normal" && whiteSpace !== "nowrap") continue;
-    text.data = text.data.replace(/[\t\n\f\r ]+/g, " ");
-    texts.push(text);
-  }
-
-  function hasLineBoundary(node: Node, before: boolean): boolean {
-    let current: Node | null = node;
-    while (current && current !== body) {
-      let sibling = before ? current.previousSibling : current.nextSibling;
-      while (sibling && isText(sibling) && !sibling.data.length)
-        sibling = before ? sibling.previousSibling : sibling.nextSibling;
-      if (sibling)
-        return (
-          isElement(sibling) &&
-          (sibling.tagName === "BR" || !!BLOCK[sibling.tagName])
-        );
-      const parent: ParentNode | null = current.parentNode;
-      if (!parent || parent === body) return true;
-      if (isElement(parent) && BLOCK[parent.tagName]) return true;
-      current = parent;
-    }
-    return true;
-  }
-
-  // Collapsed spaces at block/BR edges have no rendered width. Remove them so
-  // the serialized model matches what Thunderbird displays.
-  for (const text of texts) {
-    if (text.data.startsWith(" ") && hasLineBoundary(text, true))
-      text.data = text.data.slice(1);
-    if (text.data.endsWith(" ") && hasLineBoundary(text, false))
-      text.data = text.data.slice(0, -1);
-  }
-}
-
-// Ensure the flat fallback renders literal newlines stored in one text node.
-function ensurePreWrap(): void {
-  const body = document.body;
-  if (body && body.style.whiteSpace !== "pre-wrap")
-    body.style.whiteSpace = "pre-wrap";
-}
-
-// Rebuild the editor body from a linear string and place the caret.
-//
-// The buffer is written as a SINGLE text node containing real "\n"
-// characters. Combined with white-space:pre-wrap this makes every caret
-// offset a valid position (including empty lines and trailing newlines),
-// which avoids the editor snapping the caret off <br>/empty-node boundaries.
+// Rebuild the editor body from a linear string and place the caret. This is the
+// last-resort path for an explicit Vim edit only. Keep pre-wrap local to the new
+// block instead of changing body presentation attributes that become message
+// content.
 function writeBuffer(text: string, caret: number): void {
   const body = document.body;
   if (!body) return;
-  ensurePreWrap();
-  while (body.firstChild) body.removeChild(body.firstChild);
-  const tn = document.createTextNode(text);
-  body.appendChild(tn);
-  // In a pre-wrap contenteditable a trailing "\n" does not yield a reachable
-  // empty last line on its own. Append a padding <br> (skipped by readBuffer /
-  // domPointAt as a trailing bogus node) so the caret can land there.
-  if (text.length === 0 || text.charAt(text.length - 1) === "\n") {
-    body.appendChild(document.createElement("br"));
-  }
+  const block = document.createElement("div");
+  block.style.whiteSpace = "pre-wrap";
+  const textNode = document.createTextNode(text);
+  block.appendChild(textNode);
+  body.replaceChildren(block);
   const off = caret < 0 ? 0 : caret > text.length ? text.length : caret;
   const range = document.createRange();
-  range.setStart(tn, off);
+  range.setStart(textNode, off);
   range.collapse(true);
   const sel = window.getSelection()!;
   sel.removeAllRanges();
@@ -478,6 +337,51 @@ function commonSuffixLen(a: string, b: string, prefix: number): number {
   )
     s++;
   return s;
+}
+
+interface TextDiff {
+  start: number;
+  oldEnd: number;
+  replacement: string;
+}
+
+// Repeated characters can produce two equally small diffs. Anchor the choice to
+// the resulting Vim cursor so an edit beside a textless element stays on the
+// side the user targeted instead of jumping across that element.
+function textDiff(oldText: string, newText: string, caret: number): TextDiff {
+  function fromPrefix(prefix: number, suffix: number): TextDiff {
+    return {
+      start: prefix,
+      oldEnd: oldText.length - suffix,
+      replacement: newText.slice(prefix, newText.length - suffix),
+    };
+  }
+
+  const leading = commonPrefixLen(oldText, newText);
+  const prefixFirst = fromPrefix(
+    leading,
+    commonSuffixLen(oldText, newText, leading),
+  );
+  const trailing = commonSuffixLen(oldText, newText, 0);
+  const prefixLimit = Math.min(
+    oldText.length - trailing,
+    newText.length - trailing,
+  );
+  let alternatePrefix = 0;
+  while (
+    alternatePrefix < prefixLimit &&
+    oldText.charCodeAt(alternatePrefix) === newText.charCodeAt(alternatePrefix)
+  )
+    alternatePrefix++;
+  const suffixFirst = fromPrefix(alternatePrefix, trailing);
+
+  function distance(diff: TextDiff): number {
+    const newEnd = diff.start + diff.replacement.length;
+    return Math.min(Math.abs(diff.start - caret), Math.abs(newEnd - caret));
+  }
+  return distance(suffixFirst) < distance(prefixFirst)
+    ? suffixFirst
+    : prefixFirst;
 }
 
 // Gecko may preserve an inserted space at a block join as NBSP. That is the
@@ -519,10 +423,11 @@ function applyNativeTransaction(
   placeCaret: boolean,
 ): boolean {
   if (!sharedNativeHistory || oldText === newText) return false;
-  const p = commonPrefixLen(oldText, newText);
-  const sfx = commonSuffixLen(oldText, newText, p);
-  const qOld = oldText.length - sfx;
-  const repl = newText.slice(p, newText.length - sfx);
+  const { start: p, oldEnd: qOld, replacement: repl } = textDiff(
+    oldText,
+    newText,
+    caret,
+  );
   traceDebug("native-edit:start", {
     start: p,
     oldEnd: qOld,
@@ -530,6 +435,16 @@ function applyNativeTransaction(
     old: textFingerprint(oldText),
     next: textFingerprint(newText),
   });
+  const body = document.body;
+  if (
+    body &&
+    projectComposeBody(body).atomicOffsets.some(
+      (offset) => p < offset && offset < qOld,
+    )
+  ) {
+    disableNativeHistoryBridge("atomic-range");
+    return false;
+  }
   if (!selectRangeInDom(p, qOld)) {
     disableNativeHistoryBridge("range-selection-failed");
     return false;
@@ -581,23 +496,59 @@ function setNativeCaret(offset: number): void {
   }
 }
 
-// Replace linear span [start, end) with `repl` via DOM range surgery. Used
-// when the edit crosses a text-node / <br> / block boundary. Newlines in
-// `repl` are kept as literal "\n" characters, which white-space:pre-wrap
-// renders as breaks and readBuffer/domPointAt both count consistently.
-function generalReplace(start: number, end: number, repl: string): boolean {
-  const bs = domBoundary(start);
-  const be = domBoundary(end);
-  if (!bs || !be) return false;
+// Replace linear span [start, end) through the projection entries. Deleting
+// each represented character separately preserves images and other DOM nodes
+// that intentionally contribute no text to the Vim model. The returned restore
+// function puts the containing block back exactly if projection verification
+// fails, so structural fallbacks never inspect a partially edited tree.
+function generalReplace(
+  start: number,
+  end: number,
+  repl: string,
+): (() => void) | null {
+  const body = document.body;
+  if (!body) return null;
+  const projection = projectComposeBody(body);
+  if (start < 0 || end < start || end > projection.entries.length) return null;
+
+  const insertion =
+    start < end
+      ? projection.entries[start].start
+      : projection.boundaryAt(start, "left");
+  const finalBoundary =
+    start < end ? projection.entries[end - 1].end : insertion;
+  if (!insertion || !finalBoundary) return null;
+  const block = nearestBlock(insertion.node);
+  if (!block || block !== nearestBlock(finalBoundary.node)) return null;
+  const snapshot = block.cloneNode(true) as Element;
+  const restore = () => {
+    block.replaceChildren(...Array.from(snapshot.childNodes));
+  };
+
   try {
-    const range = document.createRange();
-    range.setStart(bs.node, bs.offset);
-    range.setEnd(be.node, be.offset);
-    range.deleteContents();
-    if (repl) range.insertNode(document.createTextNode(repl));
-    return true;
+    for (let i = end - 1; i >= start; i--) {
+      const entry = projection.entries[i];
+      const range = document.createRange();
+      range.setStart(entry.start.node, entry.start.offset);
+      range.setEnd(entry.end.node, entry.end.offset);
+      range.deleteContents();
+    }
+    if (repl) {
+      const range = document.createRange();
+      range.setStart(insertion.node, insertion.offset);
+      range.collapse(true);
+      const fragment = document.createDocumentFragment();
+      const lines = repl.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i]) fragment.appendChild(document.createTextNode(lines[i]));
+        if (i + 1 < lines.length) fragment.appendChild(document.createElement("br"));
+      }
+      range.insertNode(fragment);
+    }
+    return restore;
   } catch {
-    return false;
+    restore();
+    return null;
   }
 }
 
@@ -607,7 +558,7 @@ function generalReplace(start: number, end: number, repl: string): boolean {
 function nearestBlock(node: Node): Element | null {
   let n: Node | null = node && isText(node) ? node.parentNode : node;
   while (n && n !== document.body) {
-    if (isElement(n) && BLOCK[n.tagName]) return n;
+    if (isElement(n) && isComposeBlock(n)) return n;
     n = n.parentNode;
   }
   return null;
@@ -625,52 +576,12 @@ function editCrossesBlock(p: number, qOld: number, oldLen: number): boolean {
   return ba !== bb;
 }
 
-// Linear [start, end) span of every direct child of body, serialized exactly
-// like readBuffer (synthetic block-boundary newlines included; status/cursor/
-// highlight overlays and the bogus trailing <br> excluded). Lets a structural
-// edit target just the touched top-level blocks instead of the whole body.
+// Linear [start, end) span of every direct child of body. It comes from the
+// same projection as reads and boundaries, so whitespace/newline rules cannot
+// drift between rich-DOM preservation and editing.
 function topLevelSpans(): Span[] | null {
   const body = document.body;
-  if (!body) return null;
-  let acc = 0;
-  let lastCh = "";
-  function measure(node: Node): void {
-    if (isText(node)) {
-      acc += node.data.length;
-      if (node.data.length) lastCh = node.data.charAt(node.data.length - 1);
-      return;
-    }
-    if (!isElement(node) || isChromeOverlay(node)) return;
-    if (node.tagName === "BR") {
-      if (isBogusTrailingBr(node)) return;
-      acc += 1;
-      lastCh = "\n";
-      return;
-    }
-    if (BLOCK[node.tagName] && acc > 0 && lastCh !== "\n") {
-      acc += 1;
-      lastCh = "\n";
-    }
-    const ch = node.childNodes;
-    for (let i = 0; i < ch.length; i++) measure(ch[i]);
-    if (hasBlockBreakAfter(node) && acc > 0 && lastCh !== "\n") {
-      acc += 1;
-      lastCh = "\n";
-    }
-  }
-  const spans: Span[] = [];
-  const kids = body.childNodes;
-  for (let i = 0; i < kids.length; i++) {
-    const node = kids[i];
-    const over = isChromeOverlay(node);
-    const s = acc;
-    const leadingBreak =
-      isElement(node) && !!BLOCK[node.tagName] && acc > 0 && lastCh !== "\n";
-    measure(node);
-    if (!over)
-      spans.push({ node: node, start: s, end: acc, leadingBreak });
-  }
-  return spans;
+  return body ? Array.from(projectComposeBody(body).topLevelSpans) : null;
 }
 
 // Index of the span whose [start, end) contains offset o, else the last span
@@ -701,26 +612,57 @@ function scopedRewrite(
   if (!body) return false;
   const spans = topLevelSpans();
   if (!spans || !spans.length) return false;
-  const i0 = childIndexContaining(spans, p > 0 ? p - 1 : p);
-  const lastOld = oldText.length > 0 ? oldText.length - 1 : 0;
-  const i1 = childIndexContaining(
-    spans,
-    qOld < oldText.length ? qOld : lastOld,
-  );
+  let i0 = childIndexContaining(spans, p > 0 ? p - 1 : p);
+  let i1: number;
+  // A previous whole-line deletion leaves an empty fallback block behind. Use
+  // that block for a subsequent undo insertion instead of consuming the rich
+  // quote/signature whose projected content starts at the same offset.
+  if (p === qOld) {
+    const emptyBlock = spans.findIndex(
+      (span) =>
+        span.start === p &&
+        span.end === p &&
+        isElement(span.node) &&
+        isComposeBlock(span.node),
+    );
+    if (emptyBlock >= 0) i0 = emptyBlock;
+    i1 = i0;
+  } else {
+    const lastOld = oldText.length > 0 ? oldText.length - 1 : 0;
+    i1 = childIndexContaining(
+      spans,
+      qOld < oldText.length ? qOld : lastOld,
+    );
+  }
   if (i0 < 0 || i1 < 0 || i1 < i0) return false;
+
+  const pureDeletion = newText.length === oldText.length - (qOld - p);
+  const preservedNext = pureDeletion
+    ? spans.findIndex(
+        (span, index) =>
+          index > i0 &&
+          span.start + (span.leadingBreak ? 1 : 0) === qOld,
+      )
+    : -1;
+  const affectedContentStart =
+    spans[i0].start + (spans[i0].leadingBreak ? 1 : 0);
+  const keepEmptyBlock =
+    preservedNext > i0 && p <= affectedContentStart && preservedNext <= i1;
+  if (keepEmptyBlock) i1 = preservedNext - 1;
+
   const startOff = spans[i0].start;
   const endOff = spans[i1].end;
   const newEndOff = endOff + (newText.length - oldText.length);
-  if (newEndOff < startOff) return false;
+  if (!keepEmptyBlock && newEndOff < startOff) return false;
   // A top-level block span owns the synthetic newline emitted when entering
   // that block. The replacement block emits it too, so do not duplicate it in
   // the replacement text node.
   const sliceStart = startOff + (spans[i0].leadingBreak ? 1 : 0);
-  const slice = newText.slice(sliceStart, newEndOff);
+  const slice = keepEmptyBlock ? "" : newText.slice(sliceStart, newEndOff);
   const parent = spans[i0].node.parentNode!;
   const stop = spans[i1].node.nextSibling;
   const anchor = spans[i0].node;
-  if (slice.length > 0) {
+  if (slice.length > 0 || keepEmptyBlock) {
     const div = document.createElement("div");
     div.style.whiteSpace = "pre-wrap";
     div.appendChild(document.createTextNode(slice));
@@ -751,14 +693,15 @@ function applyEdit(
     if (placeCaret) setNativeCaret(caret);
     return;
   }
-  const p = commonPrefixLen(oldText, newText);
-  const sfx = commonSuffixLen(oldText, newText, p);
-  const qOld = oldText.length - sfx;
-  const repl = newText.slice(p, newText.length - sfx);
+  const { start: p, oldEnd: qOld, replacement: repl } = textDiff(
+    oldText,
+    newText,
+    caret,
+  );
 
-  // Fast path: the whole changed span lives inside one text node. Splicing its
-  // character data touches nothing else, so it is exact and formatting-safe
-  // (literal newlines are fine under pre-wrap).
+  // Fast path: the whole changed span lives inside one text node. Verify the
+  // projected result because a normal-flow node can collapse newly inserted
+  // whitespace differently from the Vim buffer.
   const a = domPointAt(p);
   const b = domPointAt(qOld);
   if (
@@ -768,13 +711,30 @@ function applyEdit(
     !b.br &&
     a.node === b.node &&
     isText(a.node) &&
+    !repl.includes("\n") &&
     a.offset <= b.offset
   ) {
     const d = a.node.data;
     a.node.data = d.slice(0, a.offset) + repl + d.slice(b.offset);
-    if (placeCaret) setNativeCaret(caret);
-    traceDebug("dom-edit:text-splice", { start: p, oldEnd: qOld });
-    return;
+    const check = readBuffer();
+    if (check?.text === newText) {
+      if (placeCaret) setNativeCaret(caret);
+      traceDebug("dom-edit:text-splice", { start: p, oldEnd: qOld });
+      return;
+    }
+    // Restore the exact source node before trying a structural fallback. This
+    // keeps source indentation intact and gives scopedRewrite clean spans.
+    a.node.data = d;
+    const rewritten = scopedRewrite(
+      oldText,
+      newText,
+      p,
+      qOld,
+      caret,
+      placeCaret,
+    );
+    traceDebug("dom-edit:scoped-after-text-splice", { rewritten });
+    if (rewritten) return;
   }
 
   // A cross-block edit (e.g. J joining two <p>) can't be spliced: deleting
@@ -793,19 +753,23 @@ function applyEdit(
     );
     traceDebug("dom-edit:scoped-rewrite", { rewritten });
     if (rewritten) return;
-  } else if (generalReplace(p, qOld, repl)) {
-    // Within-block cross-boundary edit (e.g. spanning a <br> or inline tag).
-    // The range surgery preserves surrounding formatting when it reproduces
-    // newText exactly.
-    const check = readBuffer();
-    const matched = !!check && check.text === newText;
-    traceDebug("dom-edit:range", { matched });
-    if (matched) {
-      if (placeCaret) setNativeCaret(caret);
-      return;
+  } else {
+    const restore = generalReplace(p, qOld, repl);
+    if (restore) {
+      // Within-block cross-boundary edit (e.g. spanning a <br> or inline tag).
+      // The range surgery preserves surrounding formatting when it reproduces
+      // newText exactly.
+      const check = readBuffer();
+      const matched = !!check && check.text === newText;
+      traceDebug("dom-edit:range", { matched });
+      if (matched) {
+        if (placeCaret) setNativeCaret(caret);
+        return;
+      }
+      restore();
     }
-    // The splice didn't reproduce newText; try the scoped re-render before the
-    // last-resort flat writer.
+    // The splice didn't reproduce newText; try the scoped re-render from the
+    // restored tree before the last-resort flat writer.
     const rewritten = scopedRewrite(
       oldText,
       newText,
@@ -841,7 +805,8 @@ function syncDom(placeCaret: boolean): void {
   if (!document.body) return;
   const cur = readBuffer();
   const oldText = cur ? cur.text : "";
-  const attemptedNative = sharedNativeHistory && oldText !== state.text;
+  const textChanged = oldText !== state.text;
+  const attemptedNative = sharedNativeHistory && textChanged;
   const appliedNative =
     oldText !== state.text &&
     applyNativeTransaction(oldText, state.text, state.cursor, placeCaret);
@@ -862,7 +827,23 @@ function syncDom(placeCaret: boolean): void {
     setNativeCaret(state.cursor);
   }
   if (appliedNative) recordHistoryGroup(nativeHistoryGroups, 1);
-  ensureTrailingPad(state.text);
+  if (textChanged) {
+    syncEditorPad(state.text);
+    if (placeCaret) setNativeCaret(state.cursor);
+  }
+}
+
+// Gecko needs a final bogus <br> to make an empty trailing line caret-reachable.
+// Add it only as part of an explicit edit/history operation; reads, rendering,
+// startup, and navigation never create or remove message nodes.
+function syncEditorPad(text: string): void {
+  const body = document.body;
+  if (!body) return;
+  const last = body.lastChild;
+  const hasPad = !!last && isElement(last) && last.tagName === "BR";
+  const needsPad = text.length === 0 || text.endsWith("\n");
+  if (needsPad && !hasPad) body.appendChild(document.createElement("br"));
+  if (!needsPad && hasPad) body.removeChild(last);
 }
 
 // After the app handled a native paste/cut/undo in Normal mode, pull the
@@ -905,195 +886,212 @@ function afterVisualNativeCommand(caretOffset: number): void {
   updateBar();
 }
 
-// A buffer ending in "\n" (or empty) needs a trailing padding <br> so the last
-// empty line is reachable under pre-wrap; readBuffer/domPointAt skip it as a
-// bogus node. Mirrors the invariant the flat writeBuffer used to maintain.
-function ensureTrailingPad(text: string): void {
-  const body = document.body;
-  if (!body) return;
-  const needs = text.length === 0 || text.charAt(text.length - 1) === "\n";
-  const last = body.lastChild;
-  const lastIsBr = last instanceof Element && last.tagName === "BR";
-  if (needs && !lastIsBr) {
-    body.appendChild(document.createElement("br"));
-  } else if (!needs && lastIsBr && isBogusTrailingBr(last)) {
-    body.removeChild(last);
-  }
-}
 
 // ---------------------------------------------------- block cursor overlay
 
-// Map a linear buffer offset to a DOM point { node, offset, br } by walking
-// the body exactly the way readBuffer serializes it -- including the synthetic
-// newline inserted at a block-element boundary. Keeping this walk in lockstep
-// with readBuffer is what lets offsets stay correct in a rich (non-flat) DOM.
+// Map a linear offset through the shared read-only projection.
 function domPointAt(target: number, preferNext = false): DomPoint | null {
   const body = document.body;
-  if (!body) return null;
-  let acc = 0;
-  let lastCh = ""; // last emitted character ("" = nothing emitted yet)
-  let lastLeaf: Boundary | null = null; // DOM point just after the last emitted character
-  let boundaryAtTarget: Boundary | null = null;
-  let result: DomPoint | null = null;
-  function visit(node: Node): void {
-    if (result) return;
-    if (isText(node)) {
-      const data = node.data;
-      const len = data.length;
-      if (target < acc + len || (!preferNext && target === acc + len)) {
-        result = { node: node, offset: target - acc, br: false };
-        return;
-      }
-      if (target === acc + len)
-        boundaryAtTarget = { node: node, offset: len };
-      acc += len;
-      if (len) {
-        lastCh = data.charAt(len - 1);
-        lastLeaf = { node: node, offset: len };
-      }
-      return;
-    }
-    if (!isElement(node)) return;
-    if (isChromeOverlay(node)) return;
-    if (node.tagName === "BR") {
-      if (isBogusTrailingBr(node)) return; // padding node, not a newline
-      if (target === acc) {
-        result = { node: node, offset: 0, br: true };
-        return;
-      }
-      acc += 1;
-      lastCh = "\n";
-      const p = node.parentNode!;
-      lastLeaf = {
-        node: p,
-        offset: Array.from<Node>(p.childNodes).indexOf(node) + 1,
-      };
-      // Keep the point after a final <br>: an empty last line has no following
-      // text node that can otherwise resolve its cursor position.
-      if (target === acc) boundaryAtTarget = lastLeaf;
-      return;
-    }
-    // Entering a block element emits a newline (unless one is already there),
-    // mirroring readBuffer. Its DOM point is the end of the previous line.
-    if (BLOCK[node.tagName] && acc > 0 && lastCh !== "\n") {
-      if (target === acc) {
-        result = lastLeaf || { node: node, offset: 0, br: false };
-        return;
-      }
-      acc += 1;
-      lastCh = "\n";
-      if (preferNext && target === acc) boundaryAtTarget = lastLeaf;
-    }
-    const children = node.childNodes;
-    for (let i = 0; i < children.length && !result; i++) visit(children[i]);
-    if (
-      !result &&
-      hasBlockBreakAfter(node) &&
-      acc > 0 &&
-      lastCh !== "\n"
-    ) {
-      if (target === acc) {
-        result = lastLeaf || { node: node, offset: children.length, br: false };
-        return;
-      }
-      acc += 1;
-      lastCh = "\n";
-      if (preferNext && target === acc) boundaryAtTarget = lastLeaf;
-    }
-  }
-  visit(body);
-  return result || boundaryAtTarget;
+  return body
+    ? projectComposeBody(body).pointAt(target, preferNext ? "right" : "left")
+    : null;
 }
 
-// A DOM boundary { node, offset } suitable for Range.setStart/setEnd. Unlike a
-// domPointAt result, a `br` newline is expressed as its index in the parent so
-// a range can span (and thus delete) the break itself.
 function domBoundary(offset: number): Boundary | null {
-  const p = domPointAt(offset);
-  if (!p) return null;
-  if (p.br) {
-    const parent = p.node.parentNode!;
-    return {
-      node: parent,
-      offset: Array.from<Node>(parent.childNodes).indexOf(p.node),
-    };
-  }
-  return { node: p.node, offset: p.offset };
+  const body = document.body;
+  return body ? projectComposeBody(body).boundaryAt(offset, "left") : null;
 }
 
-// Rect of the character the Normal-mode cursor sits on (viewport coords).
-// Returns { rect, collapsed } where `collapsed` means there is no character
-// under the cursor (empty line / end of line) so a default width is used.
-function cursorRectAt(
-  pos: number,
-): { rect: DOMRect; collapsed: boolean } | null {
-  const p = domPointAt(pos);
-  if (!p) return null;
-  const ch =
-    !p.br && isText(p.node) && p.offset < p.node.data.length
-      ? p.node.data[p.offset]
-      : null;
-  const onChar = ch !== null && ch !== "\n";
+function rangeRect(range: Range): DOMRect | null {
+  const rects = range.getClientRects();
+  const rect = rects.length
+    ? rects[rects.length - 1]
+    : range.getBoundingClientRect();
+  return rect && (rect.width > 0 || rect.height > 0) ? rect : null;
+}
+
+function entryRect(entry: ProjectionEntry): DOMRect | null {
   const range = document.createRange();
   try {
-    if (onChar && isText(p.node)) {
-      range.setStart(p.node, p.offset);
-      range.setEnd(p.node, p.offset + 1);
-      const rects = range.getClientRects();
-      const rect = rects.length
-        ? rects[rects.length - 1]
-        : range.getBoundingClientRect();
-      return { rect: rect, collapsed: false };
-    }
-    // Empty line / end of line / newline char: a collapsed range at a line
-    // boundary is ambiguous and Gecko often reports the previous line's end,
-    // so always measure via an inserted marker which sits in the correct
-    // line's flow.
-    if (p.br) range.setStartBefore(p.node);
-    else range.setStart(p.node, p.offset);
-    range.collapse(true);
-    return { rect: markerRect(range), collapsed: true };
+    range.setStart(entry.start.node, entry.start.offset);
+    range.setEnd(entry.end.node, entry.end.offset);
+    return rangeRect(range);
   } catch {
     return null;
   }
 }
 
-// Insert a zero-width span at the (collapsed) range, measure it, remove it.
-// Inserting mid-text splits the node, so normalize afterward to restore the
-// single-text-node form. The disturbed native selection does not matter in
-// Normal/Visual mode (we drive the cursor from engine state, not the DOM).
-function markerRect(range: Range): DOMRect {
-  const marker = document.createElement("span");
-  marker.textContent = "\u200b";
-  range.insertNode(marker);
-  const rect = marker.getBoundingClientRect();
-  if (marker.parentNode) marker.parentNode.removeChild(marker);
-  if (document.body) document.body.normalize();
-  return rect;
+function selectedNodeRect(node: Node): DOMRect | null {
+  const range = document.createRange();
+  try {
+    range.selectNode(node);
+    return rangeRect(range);
+  } catch {
+    return null;
+  }
 }
 
-function cursorRect(): { rect: DOMRect; collapsed: boolean } | null {
-  return cursorRectAt(state.cursor);
+function lineMetrics(boundary: Boundary): {
+  left: number;
+  top: number;
+  height: number;
+} {
+  const body = document.body;
+  const element =
+    boundary.node instanceof Element
+      ? boundary.node
+      : boundary.node.parentElement || body;
+  const style = element ? window.getComputedStyle(element) : null;
+  const fontSize = Number.parseFloat(style?.fontSize || "") || 16;
+  const parsedLineHeight = Number.parseFloat(style?.lineHeight || "");
+  const height = Number.isFinite(parsedLineHeight)
+    ? parsedLineHeight
+    : Math.max(16, fontSize * 1.2);
+  const rect = (nearestBlock(boundary.node) || element || body)?.getBoundingClientRect();
+  const paddingLeft = Number.parseFloat(style?.paddingLeft || "") || 0;
+  return {
+    left: (rect?.left ?? 0) + paddingLeft,
+    top: rect?.top ?? 0,
+    height,
+  };
 }
 
-function ensureCursor(): HTMLElement {
-  let el = document.getElementById("thundervim-cursor");
+function collapsedRangeRect(boundary: Boundary): DOMRect | null {
+  const range = document.createRange();
+  try {
+    range.setStart(boundary.node, boundary.offset);
+    range.collapse(true);
+    return rangeRect(range);
+  } catch {
+    return null;
+  }
+}
+
+function zeroWidthRect(left: number, top: number, height: number): DOMRect {
+  return new DOMRect(left, top, 0, height);
+}
+
+function isLineBreakEntry(entry: ProjectionEntry | null): boolean {
+  return (
+    !!entry &&
+    (entry.kind === "br" ||
+      entry.kind === "synthetic" ||
+      (entry.kind === "text" && entry.char === "\n"))
+  );
+}
+
+// Read-only geometry for the Normal-mode cursor. Normal characters use their
+// exact Range fragments. Newlines and empty/end positions are derived from the
+// adjacent character, <br>, or containing block; no marker enters the message.
+function cursorRectAt(
+  pos: number,
+  projection?: DomProjection,
+): { rect: DOMRect; collapsed: boolean } | null {
+  const body = document.body;
+  if (!body) return null;
+  const currentProjection = projection ?? projectComposeBody(body);
+  const entry = currentProjection.entryAt(pos);
+  if (entry && entry.kind === "text" && entry.char !== "\n") {
+    const rect = entryRect(entry);
+    if (rect) return { rect, collapsed: false };
+  }
+
+  const boundary =
+    (entry ? entry.start : currentProjection.boundaryAt(pos, "left")) || {
+      node: body,
+      offset: 0,
+    };
+  const previous = pos > 0 ? currentProjection.entryAt(pos - 1) : null;
+
+  // A cursor on a line break sits at the right edge of the preceding rendered
+  // character, including the final visual fragment of a wrapped line.
+  if (isLineBreakEntry(entry)) {
+    const previousRect =
+      previous && !isLineBreakEntry(previous) ? entryRect(previous) : null;
+    if (previousRect)
+      return {
+        rect: zeroWidthRect(previousRect.right, previousRect.top, previousRect.height),
+        collapsed: true,
+      };
+    const breakRect =
+      entry?.kind === "br" ? selectedNodeRect(entry.node) : entryRect(entry!);
+    if (breakRect)
+      return {
+        rect: zeroWidthRect(breakRect.left, breakRect.top, breakRect.height),
+        collapsed: true,
+      };
+  }
+
+  // After a real or pre-wrap line break there is no character to measure.
+  // Advance by one computed line height and use the block's content edge.
+  if (isLineBreakEntry(previous)) {
+    const metrics = lineMetrics(boundary);
+    const breakRect =
+      previous?.kind === "br"
+        ? selectedNodeRect(previous.node)
+        : entryRect(previous!);
+    const top = breakRect
+      ? breakRect.height > 0
+        ? breakRect.bottom
+        : breakRect.top + metrics.height
+      : metrics.top + metrics.height;
+    return {
+      rect: zeroWidthRect(
+        metrics.left,
+        top,
+        breakRect?.height || metrics.height,
+      ),
+      collapsed: true,
+    };
+  }
+
+  const collapsed = collapsedRangeRect(boundary);
+  if (collapsed) return { rect: collapsed, collapsed: true };
+
+  if (previous) {
+    const previousRect = entryRect(previous);
+    if (previousRect)
+      return {
+        rect: zeroWidthRect(previousRect.right, previousRect.top, previousRect.height),
+        collapsed: true,
+      };
+  }
+
+  const metrics = lineMetrics(boundary);
+  return {
+    rect: zeroWidthRect(metrics.left, metrics.top, metrics.height),
+    collapsed: true,
+  };
+}
+
+function cursorRect(
+  projection?: DomProjection,
+): { rect: DOMRect; collapsed: boolean } | null {
+  return cursorRectAt(state.cursor, projection);
+}
+
+function ensureCursor(): HTMLElement | null {
+  const root = document.documentElement;
+  if (!root) return null;
+  let el = rootOverlay("thundervim-cursor");
   if (!el) {
     el = document.createElement("div");
     el.id = "thundervim-cursor";
     el.setAttribute("contenteditable", "false");
-    (document.documentElement || document.body).appendChild(el);
+    root.appendChild(el);
   }
   return el;
 }
 
-function ensureMultiCursors(): HTMLElement {
-  let el = document.getElementById("thundervim-multi-cursors");
+function ensureMultiCursors(): HTMLElement | null {
+  const root = document.documentElement;
+  if (!root) return null;
+  let el = rootOverlay("thundervim-multi-cursors");
   if (!el) {
     el = document.createElement("div");
     el.id = "thundervim-multi-cursors";
     el.setAttribute("contenteditable", "false");
-    (document.documentElement || document.body).appendChild(el);
+    root.appendChild(el);
   }
   return el;
 }
@@ -1111,8 +1109,9 @@ function drawCursor(
   el.style.height = height + "px";
 }
 
-function updateExtraCursors(): void {
+function updateExtraCursors(projection?: DomProjection): void {
   const cont = ensureMultiCursors();
+  if (!cont) return;
   while (cont.firstChild) cont.removeChild(cont.firstChild);
   if (!enabled || !extraCursors.length) {
     cont.style.display = "none";
@@ -1120,7 +1119,7 @@ function updateExtraCursors(): void {
   }
   cont.style.display = "block";
   for (const pos of extraCursors) {
-    const cr = cursorRectAt(pos);
+    const cr = cursorRectAt(pos, projection);
     if (!cr) continue;
     const el = document.createElement("div");
     el.className = "thundervim-extra-cursor";
@@ -1129,25 +1128,28 @@ function updateExtraCursors(): void {
   }
 }
 
-function updateCursor(): void {
+function updateCursor(projection?: DomProjection): void {
   const el = ensureCursor();
   const normalish = enabled && state.mode !== MODE.INSERT;
-  // Hide the native thin caret while the block cursor is shown.
-  if (document.body)
-    document.body.style.caretColor = normalish ? "transparent" : "";
+  // Keep caret presentation on extension-owned <html> state. Body attributes
+  // are serialized as message content and observed by interoperability guards.
+  if (normalish)
+    document.documentElement?.setAttribute("data-thundervim-hide-caret", "");
+  else document.documentElement?.removeAttribute("data-thundervim-hide-caret");
+  if (!el) return;
   if (!normalish) {
     el.style.display = "none";
-    updateExtraCursors();
+    updateExtraCursors(projection);
     return;
   }
-  const cr = cursorRect();
+  const cr = cursorRect(projection);
   if (!cr || !cr.rect) {
     el.style.display = "none";
-    updateExtraCursors();
+    updateExtraCursors(projection);
     return;
   }
   drawCursor(el, cr);
-  updateExtraCursors();
+  updateExtraCursors(projection);
 }
 
 // Keep a Vim motion's fake cursor inside the compose viewport. The cursor is a
@@ -1196,18 +1198,30 @@ function selectionRange(): LinearRange | null {
   return null;
 }
 
-function buildDomRange(start: number, end: number): Range | null {
-  const ps = domPointAt(start);
-  // At a text-node boundary, the start belongs to the preceding content while
-  // the end belongs to the following content. This distinction matters for a
-  // native cross-block edit: selecting a line break must reach into the next
-  // block so Gecko can merge the two blocks as one undoable transaction.
-  const pe = domPointAt(end, end > start);
+function buildDomRange(
+  start: number,
+  end: number,
+  projection?: DomProjection,
+): Range | null {
+  const body = document.body;
+  if (!body) return null;
+  const currentProjection = projection ?? projectComposeBody(body);
+  // Non-empty selections use the exact source boundaries of their projected
+  // characters. This keeps textless elements between adjacent entries out of a
+  // native edit while retaining synthetic block-break ranges.
+  const ps =
+    end > start
+      ? currentProjection.entries[start]?.start
+      : currentProjection.boundaryAt(start, "left");
+  const pe =
+    end > start
+      ? currentProjection.entries[end - 1]?.end
+      : currentProjection.boundaryAt(end, "left");
   if (!ps || !pe) return null;
   const r = document.createRange();
   try {
-    r.setStart(ps.node, ps.br ? 0 : ps.offset);
-    r.setEnd(pe.node, pe.br ? 0 : pe.offset);
+    r.setStart(ps.node, ps.offset);
+    r.setEnd(pe.node, pe.offset);
   } catch {
     return null;
   }
@@ -1230,19 +1244,22 @@ function selectRangeInDom(start: number, end: number): boolean {
   }
 }
 
-function ensureHighlights(): HTMLElement {
-  let el = document.getElementById("thundervim-highlights");
+function ensureHighlights(): HTMLElement | null {
+  const root = document.documentElement;
+  if (!root) return null;
+  let el = rootOverlay("thundervim-highlights");
   if (!el) {
     el = document.createElement("div");
     el.id = "thundervim-highlights";
     el.setAttribute("contenteditable", "false");
-    (document.documentElement || document.body).appendChild(el);
+    root.appendChild(el);
   }
   return el;
 }
 
-function updateHighlights(): void {
+function updateHighlights(projection?: DomProjection): void {
   const cont = ensureHighlights();
+  if (!cont) return;
   while (cont.firstChild) cont.removeChild(cont.firstChild);
   if (!enabled) {
     cont.style.display = "none";
@@ -1282,7 +1299,11 @@ function updateHighlights(): void {
   }
   cont.style.display = "block";
   for (let ri = 0; ri < ranges.length; ri++) {
-    const range = buildDomRange(ranges[ri].start, ranges[ri].end);
+    const range = buildDomRange(
+      ranges[ri].start,
+      ranges[ri].end,
+      projection,
+    );
     if (!range) continue;
     const rects = range.getClientRects();
     for (let i = 0; i < rects.length; i++) {
@@ -1300,11 +1321,18 @@ function updateHighlights(): void {
 }
 
 function render(): void {
-  updateCursor();
-  updateHighlights();
+  const needsCursorProjection =
+    enabled && (state.mode !== MODE.INSERT || extraCursors.length > 0);
+  const projection =
+    document.body && needsCursorProjection
+      ? projectComposeBody(document.body)
+      : undefined;
+  updateCursor(projection);
+  updateHighlights(projection);
 }
 
 function removeChromeOverlays(): void {
+  document.documentElement?.removeAttribute("data-thundervim-hide-caret");
   for (const id of [
     "thundervim-status",
     "thundervim-status-host",
@@ -1313,7 +1341,7 @@ function removeChromeOverlays(): void {
     "thundervim-highlights",
     "thundervim-dump",
   ]) {
-    document.getElementById(id)?.remove();
+    rootOverlay(id)?.remove();
   }
 }
 
@@ -1939,7 +1967,7 @@ function syncExEdits(edits: ExEdit[]): void {
   if (sharedNativeHistory && nativeTransactions > 0) {
     recordHistoryGroup(nativeHistoryGroups, nativeTransactions);
   }
-  ensureTrailingPad(state.text);
+  syncEditorPad(state.text);
   setNativeCaret(state.cursor);
 }
 
@@ -2095,7 +2123,7 @@ function runNativeHistory(command: "undo" | "redo", count: number): void {
   state._hadCount = false;
   state._seq = [];
   extraCursors = [];
-  ensureTrailingPad(state.text);
+  syncEditorPad(state.text);
   setNativeCaret(state.cursor);
   updateBar();
   traceDebug("native-history:end", { command, count });
@@ -2373,12 +2401,14 @@ if (typeof window !== "undefined") window.thundervim_dump = dumpState;
 
 async function init(): Promise<void> {
   applyConfig(await loadConfig());
+  const initial = readBuffer();
+  rebaseFromEditor(
+    state,
+    initial ? initial.text : "",
+    initial ? initial.caret : 0,
+  );
   state.mode = config.defaultMode === "normal" ? MODE.NORMAL : MODE.INSERT;
   enabled = config.enableOnStart;
-  // Remove a diagnostic overlay persisted by older development builds before
-  // Thunderbird gets another chance to autosave it.
-  document.getElementById("thundervim-dump")?.remove();
-  normalizeCollapsibleWhitespace();
   document.addEventListener("keydown", onKeydown, true);
   document.addEventListener("keypress", onInputEvent, true);
   document.addEventListener("beforeinput", onInputEvent, true);

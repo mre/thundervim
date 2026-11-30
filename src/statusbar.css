@@ -5,6 +5,12 @@
  * cursor and selection/search highlight overlays.
  */
 
+/* Hide Gecko's native caret through extension-owned state on <html>. Never put
+ * this style on body: Thunderbird serializes body attributes into the message. */
+html[data-thundervim-hide-caret] body {
+    caret-color: transparent !important;
+}
+
 /* Fake block cursor for Normal / Visual mode. Invert the text and background
  * underneath without changing the editor's background.
  * It lives on <html>, never in the message. */

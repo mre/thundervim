@@ -1,6 +1,6 @@
 {
   "name": "thundervim",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "Vim keybindings for editing email in the Thunderbird compose window.",
@@ -16,10 +16,12 @@
     "watch": "node scripts/build.js --watch"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^26.1.0",
     "addons-linter": "^10.7.0",
     "esbuild": "^0.25.0",
     "eslint": "^10.6.0",
+    "jsdom": "^29.1.1",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.62.1"
   }

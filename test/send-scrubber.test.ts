@@ -78,11 +78,34 @@ test("plain-text scrubbing removes a legacy status only as a complete final line
   );
 });
 
+test("marked status scrubbing removes a status before later inserted text", () => {
+  const outgoing = [
+    "Original reply",
+    `${STATUS_MARKER}-- NORMAL --${STATUS_MARKER}1,1 All`,
+    "Reply inserted later",
+  ].join("\r\n");
+
+  assert.strictEqual(
+    scrubPlainTextBody(outgoing),
+    "Original reply\r\nReply inserted later",
+  );
+});
+
 test("marked status scrubbing never removes preceding message text", () => {
   assert.strictEqual(
     scrubPlainTextBody(`Keep this${STATUS_MARKER}-- INSERT --${STATUS_MARKER}1,1 All`),
     "Keep this",
   );
+});
+
+test("plain-text scrubbing preserves diagnostic-looking message text", () => {
+  const body = [
+    "thundervim dump",
+    '{"mode":"normal","cursor":0}',
+    "-- NORMAL -- is how the mode appears.",
+  ].join("\n");
+
+  assert.strictEqual(scrubPlainTextBody(body), body);
 });
 
 test("HTML without Thundervim nodes is returned unchanged", () => {

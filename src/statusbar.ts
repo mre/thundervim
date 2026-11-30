@@ -4,12 +4,20 @@ export function renderStatusBar(
   rightText: string,
   mode: string,
 ): void {
-  doc.getElementById("thundervim-status-host")?.remove();
-  let bar = doc.getElementById("thundervim-status");
+  const root = doc.documentElement;
+  if (!root) return;
+  const body = doc.body;
+  const host = Array.from(root.children).find(
+    (child) => child !== body && child.id === "thundervim-status-host",
+  );
+  host?.remove();
+  let bar = Array.from(root.children).find(
+    (child) => child !== body && child.id === "thundervim-status",
+  ) as HTMLElement | undefined;
   if (!bar) {
     bar = doc.createElement("div");
     bar.id = "thundervim-status";
-    (doc.documentElement || doc.body).appendChild(bar);
+    root.appendChild(bar);
   }
 
   bar.setAttribute("contenteditable", "false");
